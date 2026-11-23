@@ -6358,6 +6358,13 @@ float CharacterMoveSpeed(CHARACTER* c)
     }
 #endif// GUILD_WAR_EVENT
 
+    // VORTHANIA (22/11): +0,5 a la velocidad de todos los jugadores (caminar 12,5 / correr y alas 15,5 /
+    // Fenrir hasta 19,5). Antes de los debuffs para que Freeze siga dividiendo. Original sin esta linea.
+    if (o->Type == MODEL_PLAYER && o->Kind == KIND_PLAYER)
+    {
+        Speed += 0.5f;
+    }
+
     if (g_isCharacterBuff((&c->Object), eDeBuff_Freeze))
     {
         Speed *= 0.5f;
@@ -9573,7 +9580,9 @@ void UpdateCharacterCloth(CHARACTER* c)
         monster == MONSTER_MAGIC_SKELETON_5 || monster == MONSTER_MAGIC_SKELETON_6 ||
         monster == MONSTER_MAGIC_SKELETON_7)
     {
-        if (!o->m_pCloth)
+        // VORTHANIA: the cape is built from the posed model; until the model was drawn once it has
+        // no bones (Blood Castle crash, 22/11/2026), so wait for the next frame.
+        if (!o->m_pCloth && Models[o->Type].m_pCurrentBoneTransform != nullptr)
         {
             auto* pCloth = new CPhysicsClothMesh[1];
             pCloth[0].Create(o, 2, 18, PCT_HEAVY);
@@ -9582,7 +9591,7 @@ void UpdateCharacterCloth(CHARACTER* c)
             o->m_pCloth = (void*)pCloth;
             o->m_byNumCloth = 1;
         }
-        if (!((CPhysicsCloth*)o->m_pCloth)[0].Move2(0.005f, 5))
+        if (o->m_pCloth && !((CPhysicsCloth*)o->m_pCloth)[0].Move2(0.005f, 5))
         {
             DeleteCloth(c, o);
         }

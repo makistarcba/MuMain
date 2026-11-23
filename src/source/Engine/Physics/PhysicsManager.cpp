@@ -1068,6 +1068,14 @@ BOOL CPhysicsClothMesh::Create(OBJECT* o, int iMesh, int iBone, DWORD dwType, in
         return FALSE;
     }
 
+    // VORTHANIA: the cloth mesh is read from the model's last skinning. A model that was never posed
+    // yet (the first Magic Skeleton of a Blood Castle, behind the bridge) has no bone palette, and
+    // EnsureCpuVertices read bone 48 of a null palette at 0x900: the client closed (19 and 22/11/2026).
+    if (Models[(iBMDType == -1) ? o->Type : iBMDType].m_pCurrentBoneTransform == nullptr)
+    {
+        return FALSE;
+    }
+
     m_oOwner = o;
     m_iMesh = iMesh;
     m_iBone = iBone;

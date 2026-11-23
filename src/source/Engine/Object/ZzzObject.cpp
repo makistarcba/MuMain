@@ -2184,7 +2184,11 @@ static vec34_t* EffectWorldPose(OBJECT* o, BMD* b, float frame)
 void SkinObjectMeshes(OBJECT* o, BMD* b, bool Translate)
 {
     PlaceObjectModel(o, b);
-    vec34_t* bones = o->EnableBoneMatrix ? o->BoneTransform : EffectWorldPose(o, b, EffectFrame(o));
+    // VORTHANIA (guard, suspected cause): the client crashed in VectorRotate reading 0x900 (a null
+    // bone palette, bone 48) right when the Blood Castle gate broke (19 and 22/11/2026). Never skin
+    // with a null palette.
+    vec34_t* bones = (o->EnableBoneMatrix && o->BoneTransform != nullptr) ? o->BoneTransform
+                                                                          : EffectWorldPose(o, b, EffectFrame(o));
     // The object's own OBB belongs to its draw.
     OBB_t obb;
     b->TransformCheap(bones, o->BoundingBoxMin, o->BoundingBoxMax, &obb, Translate);

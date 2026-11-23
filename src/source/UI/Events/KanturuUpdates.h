@@ -56,5 +56,6 @@ enum class EntryResult : std::uint8_t
 void ShowEntryInfo(Stage stage, Detail detail, bool canEnter, std::uint8_t userCount, int remainingSeconds);
 void CompleteEntry(EntryResult result);
 void SetBattleInfoVisible(bool visible);
-void SetBattleTime(std::uint8_t timeLimit);
+// VORTHANIA 23/11: el server manda milisegundos en un int; con uint8_t quedaba en 0:0.
+void SetBattleTime(int timeLimit);
 }

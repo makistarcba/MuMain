@@ -876,6 +876,9 @@ void BMD::EnsureCpuVertices(int mesh) const
         return;
     if (m_CpuVertsReady[mesh])
         return;
+    // VORTHANIA: never skin with a null palette (a model that was never posed): it crashed at 0x900.
+    if (m_pCurrentBoneTransform == nullptr)
+        return;
 
     SkinVertices(mesh, m_pCurrentBoneTransform, m_LastTranslate, m_LastSkinScale);
     m_CpuVertsReady[mesh] = true;

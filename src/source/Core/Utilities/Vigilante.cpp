@@ -291,6 +291,54 @@ void EscribirTodasLasPilas()
     registro->flush();
 }
 
+// Junta la pila del hilo que fallo, a partir del contexto de la excepcion. Va
+// aparte del filtro porque __try no convive con objetos que tienen destructor
+// (el registro del filtro), y MSVC no lo compila (C2712).
+int JuntarPilaDeExcepcion(EXCEPTION_POINTERS* info, DWORD64 (&marcos)[kMaxMarcos])
+{
+    int cuantos = 0;
+#if defined(_M_IX86) || defined(_M_X64)
+    if (info == nullptr || info->ContextRecord == nullptr)
+    {
+        return 0;
+    }
+
+    CONTEXT      contexto = *info->ContextRecord;
+    STACKFRAME64 marco    = {};
+#if defined(_M_IX86)
+    const DWORD maquina    = IMAGE_FILE_MACHINE_I386;
+    marco.AddrPC.Offset    = contexto.Eip;
+    marco.AddrFrame.Offset = contexto.Ebp;
+    marco.AddrStack.Offset = contexto.Esp;
+#else
+    const DWORD maquina    = IMAGE_FILE_MACHINE_AMD64;
+    marco.AddrPC.Offset    = contexto.Rip;
+    marco.AddrFrame.Offset = contexto.Rbp;
+    marco.AddrStack.Offset = contexto.Rsp;
+#endif
+    marco.AddrPC.Mode    = AddrModeFlat;
+    marco.AddrFrame.Mode = AddrModeFlat;
+    marco.AddrStack.Mode = AddrModeFlat;
+
+    __try
+    {
+        while (cuantos < kMaxMarcos
+               && ::StackWalk64(maquina, ::GetCurrentProcess(), ::GetCurrentThread(), &marco,
+                                &contexto, nullptr, ::SymFunctionTableAccess64,
+                                ::SymGetModuleBase64, nullptr)
+               && marco.AddrPC.Offset != 0)
+        {
+            marcos[cuantos++] = marco.AddrPC.Offset;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        // Con la pila rota igual queda lo que se alcanzo a juntar.
+    }
+#endif
+    return cuantos;
+}
+
 LPTOP_LEVEL_EXCEPTION_FILTER g_filtroAnterior = nullptr;
 
 LONG WINAPI FiltroDeExcepcion(EXCEPTION_POINTERS* info)
@@ -333,11 +381,25 @@ LONG WINAPI FiltroDeExcepcion(EXCEPTION_POINTERS* info)
                         static_cast<unsigned long long>(objetivo));
     }
 
-    void* marcos[32] = {};
-    const USHORT cuantos = ::CaptureStackBackTrace(0, 32, marcos, nullptr);
-    for (USHORT i = 0; i < cuantos; ++i)
+    // La pila de DONDE fallo sale del contexto de la excepcion. CaptureStackBackTrace
+    // camina la pila de este filtro, que solo muestra el filtro y KERNELBASE (asi se
+    // perdio el lugar del cierre del Blood Castle, 19 y 22/11/2026).
+    DWORD64 marcosFalla[kMaxMarcos] = {};
+    const int escritos = JuntarPilaDeExcepcion(info, marcosFalla);
+    for (int i = 0; i < escritos; ++i)
     {
-        registro->error("CRASHEO:   #{:02} {}", i, Donde(marcos[i]));
+        registro->error("CRASHEO:   #{:02} {}", i,
+                        Donde(reinterpret_cast<const void*>(static_cast<uintptr_t>(marcosFalla[i]))));
+    }
+
+    if (escritos == 0)
+    {
+        void* marcos[32] = {};
+        const USHORT cuantos = ::CaptureStackBackTrace(0, 32, marcos, nullptr);
+        for (USHORT i = 0; i < cuantos; ++i)
+        {
+            registro->error("CRASHEO:   #{:02} {}", i, Donde(marcos[i]));
+        }
     }
 
     registro->flush();
