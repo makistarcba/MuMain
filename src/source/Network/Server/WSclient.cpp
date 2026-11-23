@@ -81,6 +81,7 @@
 #include "GameLogic/Events/Event.h"
 #include "GameLogic/Items/MixMgr.h"
 #include "World/MapInfra/MapManager.h"
+#include "World/MapInfra/MapLoad.h"
 #include "GameLogic/Events/SenatusInfo.h"
 #include "GameLogic/Events/SiegeRegistration.h"
 #include "UI/Dialogs/ConfirmRequest.h"
@@ -142,7 +143,6 @@ using namespace mu::ui::window;
 
 extern BYTE m_AltarState[];
 extern int g_iChatInputType;
-extern BOOL g_bUseChatListBox;
 
 extern BOOL g_bUseWindowMode;
 
@@ -1008,7 +1008,6 @@ void InitGame()
     SelectedItem = -1;
 
     Attacking = -1;
-    UI::Options::ResetForNewGame();
 
     CheckInventory = nullptr;
 
@@ -1153,6 +1152,10 @@ BOOL ReceiveLogOut(const BYTE* ReceiveBuffer, BOOL bEncrypted)
 void ResetClientToLoginScene()
 {
     App::Control::Events::RecordDisconnected("the game session was torn down");
+    // Before ReleaseMainData: a map load's steps hold world state that it releases.
+    World::MapLoad::Cancel();
+    // A long load showed the loading screen, which only an entered world closes.
+    HideLoadingSceneOverlay();
 
     // Mirror of the in-game logout path (see ReceiveLogOut, case 2): release the
     // active game session and return to a clean login scene. The auto-reconnect
@@ -1216,6 +1219,8 @@ int GetJoinMapServerStage(std::span<const BYTE> packet)
     return packet.size() > StageIndex ? packet[StageIndex] : 0;
 }
 
+static void FinishJoinMapServer(CHARACTER* c, const PRECEIVE_JOIN_MAP_SERVER_EXTENDED* Data);
+
 BOOL ReceiveJoinMapServer(std::span<const BYTE> ReceiveBuffer)
 {
     MouseLButton = false;
@@ -1264,8 +1269,15 @@ BOOL ReceiveJoinMapServer(std::span<const BYTE> ReceiveBuffer)
     // Before LoadWorld, which loads the stage's map parts.
     gMapManager.SetServerStage(GetJoinMapServerStage(ReceiveBuffer));
     gMapManager.WorldActive = Data->Map;
-    gMapManager.LoadWorld(gMapManager.WorldActive);
+    World::MapLoad::Begin(World::MapLoad::PackOf(gMapManager.WorldActive),
+                          gMapManager.LoadWorldSteps(gMapManager.WorldActive),
+                          [c, data = *Data] { FinishJoinMapServer(c, &data); });
+    return TRUE;
+}
 
+// ReceiveJoinMapServer once the map is ready.
+static void FinishJoinMapServer(CHARACTER* c, const PRECEIVE_JOIN_MAP_SERVER_EXTENDED* Data)
+{
     if (gMapManager.WorldActive == WD_34CRYWOLF_1ST)
     {
         SocketClient->ToGameServer()->SendCrywolfInfoRequest();
@@ -1392,10 +1404,17 @@ BOOL ReceiveJoinMapServer(std::span<const BYTE> ReceiveBuffer)
     // VORTHANIA: the event panel of a previous character is outdated.
     GameLogic::Events::EventPanel().Reset();
 
-    g_ConsoleDebug->Write(MCD_RECEIVE, L"0x03 [ReceiveJoinMapServer]");
+    // A character without a stored key configuration gets none from the server
+    // (OpenMU sends it right after the join packet, or not at all; it waited in
+    // the queue while the map loaded), so its settings are saved a moment after
+    // this, too.
+    SetJoinedMapServer();
 
-    return (TRUE);
+    g_ConsoleDebug->Write(MCD_RECEIVE, L"0x03 [ReceiveJoinMapServer]");
 }
+
+static void RevivalAfterMapLoad(CHARACTER* c, int OldWorld);
+static void FinishRevival(CHARACTER* c);
 
 void ReceiveRevival(const BYTE* ReceiveBuffer)
 {
@@ -1515,45 +1534,62 @@ void ReceiveRevival(const BYTE* ReceiveBuffer)
     gMapManager.SetServerStage(0);
     if (!gMapManager.IsServerMapLoaded(Data->Map))
     {
-        int OldWorld = gMapManager.WorldActive;
+        const int OldWorld = gMapManager.WorldActive;
 
         gMapManager.WorldActive = Data->Map;
-        gMapManager.LoadWorld(gMapManager.WorldActive);
+        World::MapLoad::Begin(World::MapLoad::PackOf(gMapManager.WorldActive),
+                              gMapManager.LoadWorldSteps(gMapManager.WorldActive),
+                              [c, OldWorld]
+                              {
+                                  RevivalAfterMapLoad(c, OldWorld);
+                                  FinishRevival(c);
+                              });
+        return;
+    }
+    FinishRevival(c);
+}
 
-        if ((gMapManager.InChaosCastle(OldWorld) == true && OldWorld != gMapManager.WorldActive) ||
-            gMapManager.InChaosCastle() == true)
-        {
-            SetCharacterClass(Hero);
-        }
-
-        if (gMapManager.InChaosCastle() == false)
-        {
-            StopBuffer(SOUND_CHAOSCASTLE, true);
-            StopBuffer(SOUND_CHAOS_ENVIR, true);
-        }
-
-        if (gMapManager.IsEmpireGuardian1() == false && gMapManager.IsEmpireGuardian2() == false &&
-            gMapManager.IsEmpireGuardian3() == false && gMapManager.IsEmpireGuardian4() == false)
-        {
-            StopBuffer(SOUND_EMPIREGUARDIAN_WEATHER_RAIN, true);
-            StopBuffer(SOUND_EMPIREGUARDIAN_WEATHER_FOG, true);
-            StopBuffer(SOUND_EMPIREGUARDIAN_WEATHER_STORM, true);
-            StopBuffer(SOUND_EMPIREGUARDIAN_INDOOR_SOUND, true);
-        }
-
-        if (gMapManager.WorldActive == -1 || c->Helper.Type != MODEL_HORN_OF_DINORANT || c->SafeZone)
-        {
-            o->Position[2] = RequestTerrainHeight(o->Position[0], o->Position[1]);
-        }
-        else
-        {
-            if (gMapManager.WorldActive == WD_8TARKAN || gMapManager.WorldActive == WD_10HEAVEN)
-                o->Position[2] = RequestTerrainHeight(o->Position[0], o->Position[1]) + 90.f;
-            else
-                o->Position[2] = RequestTerrainHeight(o->Position[0], o->Position[1]) + 30.f;
-        }
+// ReceiveRevival on another map, once that map is ready.
+static void RevivalAfterMapLoad(CHARACTER* c, int OldWorld)
+{
+    OBJECT* o = &c->Object;
+    if ((gMapManager.InChaosCastle(OldWorld) == true && OldWorld != gMapManager.WorldActive) ||
+        gMapManager.InChaosCastle() == true)
+    {
+        SetCharacterClass(Hero);
     }
 
+    if (gMapManager.InChaosCastle() == false)
+    {
+        StopBuffer(SOUND_CHAOSCASTLE, true);
+        StopBuffer(SOUND_CHAOS_ENVIR, true);
+    }
+
+    if (gMapManager.IsEmpireGuardian1() == false && gMapManager.IsEmpireGuardian2() == false &&
+        gMapManager.IsEmpireGuardian3() == false && gMapManager.IsEmpireGuardian4() == false)
+    {
+        StopBuffer(SOUND_EMPIREGUARDIAN_WEATHER_RAIN, true);
+        StopBuffer(SOUND_EMPIREGUARDIAN_WEATHER_FOG, true);
+        StopBuffer(SOUND_EMPIREGUARDIAN_WEATHER_STORM, true);
+        StopBuffer(SOUND_EMPIREGUARDIAN_INDOOR_SOUND, true);
+    }
+
+    if (gMapManager.WorldActive == -1 || c->Helper.Type != MODEL_HORN_OF_DINORANT || c->SafeZone)
+    {
+        o->Position[2] = RequestTerrainHeight(o->Position[0], o->Position[1]);
+    }
+    else
+    {
+        if (gMapManager.WorldActive == WD_8TARKAN || gMapManager.WorldActive == WD_10HEAVEN)
+            o->Position[2] = RequestTerrainHeight(o->Position[0], o->Position[1]) + 90.f;
+        else
+            o->Position[2] = RequestTerrainHeight(o->Position[0], o->Position[1]) + 30.f;
+    }
+}
+
+// The end of ReceiveRevival, on its map.
+static void FinishRevival(CHARACTER* c)
+{
     CreatePetDarkSpirit_Now(c);
     SummonLife = 0;
     GuildTeam(c);
@@ -2280,6 +2316,10 @@ int GetTeleportStage(const PRECEIVE_TELEPORT_POSITION& packet)
     return packet.Header.Size > offsetof(PRECEIVE_TELEPORT_POSITION, MapDiscriminator) ? packet.MapDiscriminator : 0;
 }
 
+static void TeleportAfterMapLoad(OBJECT* o, int OldWorld);
+static void TeleportIntoView(OBJECT* o);
+static void FinishTeleport(BYTE flag, int iEtcPart);
+
 BOOL ReceiveTeleport(const BYTE* ReceiveBuffer, BOOL bEncrypted)
 {
     UI::Inventory::RestorePickedItem();
@@ -2337,107 +2377,132 @@ BOOL ReceiveTeleport(const BYTE* ReceiveBuffer, BOOL bEncrypted)
         RemoveAllShopTitleExceptHero();
         if (!gMapManager.IsServerMapLoaded(Data->Map))
         {
-            int OldWorld = gMapManager.WorldActive;
+            const int OldWorld = gMapManager.WorldActive;
+            const BYTE flag = Data->Flag;
 
             gMapManager.WorldActive = Data->Map;
-            gMapManager.LoadWorld(gMapManager.WorldActive);
-
-            if (gMapManager.WorldActive == WD_34CRYWOLF_1ST)
-            {
-                SocketClient->ToGameServer()->SendCrywolfInfoRequest();
-            }
-
-            if ((gMapManager.InChaosCastle(OldWorld) == true && OldWorld != gMapManager.WorldActive) ||
-                gMapManager.InChaosCastle() == true)
-            {
-                PlayBuffer(SOUND_CHAOS_ENVIR, nullptr, true);
-
-                UI::Windows::Hide(mu::ui::window::INTERFACE_FRIEND);
-
-                SetCharacterClass(Hero);
-                DeleteMount(&Hero->Object);
-            }
-            if (gMapManager.InChaosCastle() == false)
-            {
-                StopBuffer(SOUND_CHAOSCASTLE, true);
-                StopBuffer(SOUND_CHAOS_ENVIR, true);
-            }
-
-            if (gMapManager.IsEmpireGuardian1() == false && gMapManager.IsEmpireGuardian2() == false &&
-                gMapManager.IsEmpireGuardian3() == false && gMapManager.IsEmpireGuardian4() == false)
-            {
-                StopBuffer(SOUND_EMPIREGUARDIAN_WEATHER_RAIN, true);
-                StopBuffer(SOUND_EMPIREGUARDIAN_WEATHER_FOG, true);
-                StopBuffer(SOUND_EMPIREGUARDIAN_WEATHER_STORM, true);
-                StopBuffer(SOUND_EMPIREGUARDIAN_INDOOR_SOUND, true);
-            }
-
-            matchEvent::CreateEventMatch(gMapManager.WorldActive);
-
-            if (gMapManager.WorldActive == -1 || Hero->Helper.Type != MODEL_HORN_OF_DINORANT || Hero->SafeZone)
-            {
-                o->Position[2] = RequestTerrainHeight(o->Position[0], o->Position[1]);
-            }
-            else
-            {
-                if (gMapManager.WorldActive == WD_8TARKAN || gMapManager.WorldActive == WD_10HEAVEN)
-                    o->Position[2] = RequestTerrainHeight(o->Position[0], o->Position[1]) + 90.f;
-                else
-                    o->Position[2] = RequestTerrainHeight(o->Position[0], o->Position[1]) + 30.f;
-            }
-
-            if (gMapManager.WorldActive >= WD_65DOPPLEGANGER1 && gMapManager.WorldActive <= WD_68DOPPLEGANGER4)
-                ;
-            else
-            {
-                wchar_t Text[256];
-                mu_swprintf(Text, I18N::Game::WelcomeTo, gMapManager.GetMapName(gMapManager.WorldActive));
-
-                UI::Chat::PostSystem(Text, mu::ui::window::TYPE_SYSTEM_MESSAGE);
-            }
+            World::MapLoad::Begin(World::MapLoad::PackOf(gMapManager.WorldActive),
+                                  gMapManager.LoadWorldSteps(gMapManager.WorldActive),
+                                  [o, OldWorld, flag, iEtcPart]
+                                  {
+                                      TeleportAfterMapLoad(o, OldWorld);
+                                      TeleportIntoView(o);
+                                      FinishTeleport(flag, iEtcPart);
+                                  });
+            return TRUE;
         }
-
-        SocketClient->ToGameServer()->SendClientReadyAfterMapChange();
-
-        g_dwLatestZoneMoving = GetTickCount();
-        g_bWhileMovingZone = FALSE;
-
-        LoadingWorld = 30;
-
-        MouseUpdateTime = 0;
-        MouseUpdateTimeMax = 6;
-
-        if (gMapManager.WorldActive < WD_65DOPPLEGANGER1 || gMapManager.WorldActive > WD_68DOPPLEGANGER4)
-        {
-            UI::Windows::Hide(mu::ui::window::INTERFACE_DOPPELGANGER_FRAME);
-        }
-        if (gMapManager.WorldActive < WD_69EMPIREGUARDIAN1 || WD_72EMPIREGUARDIAN4 < gMapManager.WorldActive)
-        {
-            UI::Windows::Hide(mu::ui::window::INTERFACE_EMPIREGUARDIAN_TIMER);
-        }
-
-        UI::Windows::HideAll();
-
-        CreatePetDarkSpirit_Now(Hero);
-        CreateEffect(BITMAP_MAGIC + 2, o->Position, o->Angle, o->Light, 0, o);
-
-        o->Alpha = 0.f;
-        EnableEvent = 0; // USE_EVENT_ELDORADO
-
-        SelectedItem = -1;
-        SelectedNpc = -1;
-        SelectedCharacter = -1;
-        SelectedOperate = -1;
-        Attacking = -1;
-        RepairEnable = 0;
+        TeleportIntoView(o);
     }
 
+    FinishTeleport(Data->Flag, iEtcPart);
+    return TRUE;
+}
+
+// ReceiveTeleport to another map, once that map is ready.
+static void TeleportAfterMapLoad(OBJECT* o, int OldWorld)
+{
+    if (gMapManager.WorldActive == WD_34CRYWOLF_1ST)
+    {
+        SocketClient->ToGameServer()->SendCrywolfInfoRequest();
+    }
+
+    if ((gMapManager.InChaosCastle(OldWorld) == true && OldWorld != gMapManager.WorldActive) ||
+        gMapManager.InChaosCastle() == true)
+    {
+        PlayBuffer(SOUND_CHAOS_ENVIR, nullptr, true);
+
+        UI::Windows::Hide(mu::ui::window::INTERFACE_FRIEND);
+
+        SetCharacterClass(Hero);
+        DeleteMount(&Hero->Object);
+    }
+    if (gMapManager.InChaosCastle() == false)
+    {
+        StopBuffer(SOUND_CHAOSCASTLE, true);
+        StopBuffer(SOUND_CHAOS_ENVIR, true);
+    }
+
+    if (gMapManager.IsEmpireGuardian1() == false && gMapManager.IsEmpireGuardian2() == false &&
+        gMapManager.IsEmpireGuardian3() == false && gMapManager.IsEmpireGuardian4() == false)
+    {
+        StopBuffer(SOUND_EMPIREGUARDIAN_WEATHER_RAIN, true);
+        StopBuffer(SOUND_EMPIREGUARDIAN_WEATHER_FOG, true);
+        StopBuffer(SOUND_EMPIREGUARDIAN_WEATHER_STORM, true);
+        StopBuffer(SOUND_EMPIREGUARDIAN_INDOOR_SOUND, true);
+    }
+
+    matchEvent::CreateEventMatch(gMapManager.WorldActive);
+
+    if (gMapManager.WorldActive == -1 || Hero->Helper.Type != MODEL_HORN_OF_DINORANT || Hero->SafeZone)
+    {
+        o->Position[2] = RequestTerrainHeight(o->Position[0], o->Position[1]);
+    }
+    else
+    {
+        if (gMapManager.WorldActive == WD_8TARKAN || gMapManager.WorldActive == WD_10HEAVEN)
+            o->Position[2] = RequestTerrainHeight(o->Position[0], o->Position[1]) + 90.f;
+        else
+            o->Position[2] = RequestTerrainHeight(o->Position[0], o->Position[1]) + 30.f;
+    }
+
+    if (gMapManager.WorldActive >= WD_65DOPPLEGANGER1 && gMapManager.WorldActive <= WD_68DOPPLEGANGER4)
+        ;
+    else
+    {
+        wchar_t Text[256];
+        mu_swprintf(Text, I18N::Game::WelcomeTo, gMapManager.GetMapName(gMapManager.WorldActive));
+
+        UI::Chat::PostSystem(Text, mu::ui::window::TYPE_SYSTEM_MESSAGE);
+    }
+}
+
+// A teleport that empties the view: the server sends the new one once the client is ready.
+static void TeleportIntoView(OBJECT* o)
+{
+    SocketClient->ToGameServer()->SendClientReadyAfterMapChange();
+
+    g_dwLatestZoneMoving = GetTickCount();
+    g_bWhileMovingZone = FALSE;
+
+    LoadingWorld = 30;
+
+    MouseUpdateTime = 0;
+    MouseUpdateTimeMax = 6;
+
+    if (gMapManager.WorldActive < WD_65DOPPLEGANGER1 || gMapManager.WorldActive > WD_68DOPPLEGANGER4)
+    {
+        UI::Windows::Hide(mu::ui::window::INTERFACE_DOPPELGANGER_FRAME);
+    }
+    if (gMapManager.WorldActive < WD_69EMPIREGUARDIAN1 || WD_72EMPIREGUARDIAN4 < gMapManager.WorldActive)
+    {
+        UI::Windows::Hide(mu::ui::window::INTERFACE_EMPIREGUARDIAN_TIMER);
+    }
+
+    UI::Windows::HideAll();
+
+    CreatePetDarkSpirit_Now(Hero);
+    CreateEffect(BITMAP_MAGIC + 2, o->Position, o->Angle, o->Light, 0, o);
+
+    o->Alpha = 0.f;
+    EnableEvent = 0; // USE_EVENT_ELDORADO
+
+    SelectedItem = -1;
+    SelectedNpc = -1;
+    SelectedCharacter = -1;
+    SelectedOperate = -1;
+    Attacking = -1;
+    RepairEnable = 0;
+}
+
+// The end of ReceiveTeleport, on its map.
+static void FinishTeleport(BYTE flag, int iEtcPart)
+{
     MUHelper::g_MuHelper.TriggerStop();
 
     Hero->Movement = false;
     SetPlayerStop(Hero);
 
-    if (Data->Flag)
+    if (flag)
         UI::Hud::ShowMapName();
 
     CreateMyGensInfluenceGroundEffect();
@@ -2447,11 +2512,9 @@ BOOL ReceiveTeleport(const BYTE* ReceiveBuffer, BOOL bEncrypted)
         Hero->EtcPart = iEtcPart;
     }
 
-    g_ConsoleDebug->Write(MCD_RECEIVE, L"0x1C [ReceiveTeleport(%d)]", Data->Flag);
+    g_ConsoleDebug->Write(MCD_RECEIVE, L"0x1C [ReceiveTeleport(%d)]", flag);
 
     App::Control::Events::RecordTeleportPacket();
-
-    return (TRUE);
 }
 
 void ReceiveEquipment(std::span<const BYTE> ReceiveBuffer)
@@ -6150,6 +6213,10 @@ void RequestInventorySync()
 extern int ItemKey;
 void ReceiveGetItem(std::span<const BYTE> ReceiveBuffer)
 {
+    // Any reply answers the pending pick up, also one which can't be read:
+    // otherwise no further pick up is sent until the next login.
+    SendGetItem = -1;
+
     auto Data = safe_cast<PHEADER_DEFAULT>(ReceiveBuffer);
     if (Data == nullptr)
     {
@@ -6162,7 +6229,12 @@ void ReceiveGetItem(std::span<const BYTE> ReceiveBuffer)
     }
     else
     {
-        if (Data->Value == GET_ITEM_ZEN)
+        if (Data->Value == GET_ITEM_ZEN && ReceiveBuffer.size() < sizeof(PRECEIVE_INVENTORY_MONEY))
+        {
+            // Without the amount it is a refusal: OpenMU sends it when the
+            // pile doesn't fit into the inventory money.
+        }
+        else if (Data->Value == GET_ITEM_ZEN)
         {
             auto Data2 = safe_cast<PRECEIVE_INVENTORY_MONEY>(ReceiveBuffer);
             if (Data2 == nullptr)
@@ -6242,7 +6314,6 @@ void ReceiveGetItem(std::span<const BYTE> ReceiveBuffer)
                 PlayBuffer(SOUND_GET_ITEM01, &Hero->Object);
         }
     }
-    SendGetItem = -1;
 
     g_ConsoleDebug->Write(MCD_RECEIVE, L"0x22 [ReceiveGetItem(%d)]", Data->Value);
 }
@@ -6344,6 +6415,29 @@ BOOL ReceiveEquipmentItemExtended(std::span<const BYTE> ReceiveBuffer)
     return (TRUE);
 }
 
+namespace
+{
+// The sound of an item which the player changed, e.g. with a jewel. An equipped item is only updated by the server,
+// and so is a rented item which expired in the bag, so they play none.
+void PlayModifiedItemSound(int itemindex)
+{
+    const ITEM* pItem = IsPlayerInventorySlot(itemindex) ? UI::Inventory::FindPlayerItem(itemindex) : nullptr;
+    if (pItem == nullptr || GameLogic::Items::IsExpiredRental(pItem) || GambleSystem::Instance().IsGambleShop())
+    {
+        return;
+    }
+
+    if (pItem->Type == ITEM_LOST_MAP || pItem->Type == ITEM_POTION + 111)
+    {
+        PlayBuffer(SOUND_KUNDUN_ITEM_SOUND);
+    }
+    else
+    {
+        PlayBuffer(SOUND_JEWEL01);
+    }
+}
+} // namespace
+
 void ReceiveModifyItemExtended(std::span<const BYTE> ReceiveBuffer)
 {
     auto Data = safe_cast<PHEADER_DEFAULT_SUBCODE_ITEM_EXTENDED>(ReceiveBuffer);
@@ -6358,36 +6452,26 @@ void ReceiveModifyItemExtended(std::span<const BYTE> ReceiveBuffer)
     int length = CalcItemLength(itemData);
     itemData = itemData.subspan(0, length);
 
-    if (UI::Inventory::HasPickedItem())
-    {
-        UI::Inventory::DiscardPickedItem();
-    }
-
     int itemindex = Data->Index;
+    UI::Inventory::DiscardPickedItemUpdatedBy(itemindex);
+
     if (IsPlayerInventorySlot(itemindex) && UI::Inventory::FindPlayerItem(itemindex))
         UI::Inventory::RemoveItem(itemindex);
 
     bool shouldResyncInventory = false;
     if (IsPlayerInventorySlot(itemindex))
         shouldResyncInventory = !UI::Inventory::InsertItem(itemindex, itemData);
+    else if (itemindex >= 0 && itemindex < MAX_EQUIPMENT_INDEX)
+        // An equipped item changed, e.g. a rented one expired: it's equipped again, with the new data.
+        shouldResyncInventory = !UI::Inventory::InsertItem(itemindex, itemData);
 
     if (shouldResyncInventory)
     {
         RequestInventorySync();
+        return;
     }
 
-    int iType = Items[itemindex].Item.Type;
-    if (iType == ITEM_LOST_MAP || iType == ITEM_POTION + 111)
-    {
-        PlayBuffer(SOUND_KUNDUN_ITEM_SOUND);
-    }
-    else if (GambleSystem::Instance().IsGambleShop())
-    {
-    }
-    else
-    {
-        PlayBuffer(SOUND_JEWEL01);
-    }
+    PlayModifiedItemSound(itemindex);
 }
 
 BOOL ReceiveTalk(const BYTE* ReceiveBuffer, BOOL bEncrypted)
@@ -10066,12 +10150,11 @@ void ReceiveOption(const BYTE* ReceiveBuffer)
     UI::Hud::SetItemHotkey(UI::Hud::ItemHotkey::W, Data->KeyQWE[1] + ITEM_POTION, byWLevel);
     UI::Hud::SetItemHotkey(UI::Hud::ItemHotkey::E, Data->KeyQWE[2] + ITEM_POTION, byELevel);
 
-    BYTE wChatListBoxSize = (Data->ChatLogBox >> 4) * 3;
-    BYTE wChatListBoxBackAlpha = Data->ChatLogBox & 0x0F;
+    const bool chatBoxRestored = UI::Options::ApplySavedChatBox(Data->ChatLogBox);
 
     UI::Hud::SetItemHotkey(UI::Hud::ItemHotkey::R, Data->KeyR + ITEM_POTION, byRLevel);
 
-    SetKeyConfigurationReceived(true);
+    SetKeyConfigurationReceived(true, chatBoxRestored);
 }
 
 void ReceiveEventChipInfomation(const BYTE* ReceiveBuffer)
@@ -13184,7 +13267,8 @@ bool ReceivePeriodItemList(const BYTE* pReceiveBuffer)
     }
     else
     {
-        ITEM* pItem = UI::Inventory::FindMainInventoryItem(Data->wItemSlotIndex);
+        // The main inventory or its extension.
+        ITEM* pItem = UI::Inventory::FindPlayerItem(Data->wItemSlotIndex);
 
         if (pItem == nullptr)
             return false;
@@ -13977,6 +14061,18 @@ static void ProcessPacket(const BYTE* ReceiveBuffer, int32_t Size)
             else
             {
                 g_ConsoleDebug->Write(MCD_RECEIVE, L"Recv [0xF5][0x09] (too short: %d bytes)", Size);
+            }
+        }
+        else if (subcode == 0x0B)
+        {
+            // The minimum master level and resets of the warps of the server's list, right after it.
+            if (const auto requirements = GameLogic::Warps::ReadServerWarpRequirements(ReceiveBuffer, Size))
+            {
+                SEASON3B::CMoveCommandData::GetInstance()->ApplyServerWarpRequirements(*requirements);
+            }
+            else
+            {
+                g_ConsoleDebug->Write(MCD_RECEIVE, L"Recv [0xF5][0x0B] (too short: %d bytes)", Size);
             }
         }
         else if (subcode == GameLogic::Events::EventPanelState::SubCode && !bIsC1C3)
@@ -15550,13 +15646,6 @@ void ClearBuffPhysicalEffect(eBuffState buff, OBJECT* o)
     }
     break;
 
-    case eBuff_Defense:
-    {
-        DeleteJoint(MODEL_SPEARSKILL, o, 4);
-        DeleteJoint(MODEL_SPEARSKILL, o, 9);
-    }
-    break;
-
     case eBuff_AddAG:
     {
         DeleteEffect(BITMAP_LIGHT, o, 2);
@@ -15578,20 +15667,11 @@ void ClearBuffPhysicalEffect(eBuffState buff, OBJECT* o)
     }
     break;
 
-    case eBuff_HelpNpc:
-    {
-        DeleteJoint(MODEL_SPEARSKILL, o, 4);
-        DeleteJoint(MODEL_SPEARSKILL, o, 9);
-    }
-    break;
-
     case eBuff_RemovalMagic:
     {
         DeleteEffect(BITMAP_LIGHT, o, 2);
         DeleteEffect(BITMAP_LIGHT, o, 1);
         DeleteEffect(BITMAP_SKULL, o, 0);
-        DeleteJoint(MODEL_SPEARSKILL, o, 4);
-        DeleteJoint(MODEL_SPEARSKILL, o, 9);
         DeleteJoint(MODEL_SPEARSKILL, o, 0);
     }
     break;
