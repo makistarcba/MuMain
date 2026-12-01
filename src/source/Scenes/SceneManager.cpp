@@ -5,6 +5,7 @@
 #include "stdafx.h"
 #include "App/Control/DrawPurityCheck.h"
 #include "Core/Utilities/DrawSpawnCheck.h"
+#include "Render/Renderer/PresentedFrameStats.h"
 #include "Audio/SoundSource.h"
 #include "Core/Input/KeyState.h"
 #include "Core/Input/SyntheticInput.h"
@@ -23,6 +24,8 @@
 #include "SceneManager.h"
 #include "Core/Utilities/FrameProfiler.h"
 #include "UI/Diagnostics/DiagnosticsOverlay.h"
+#include "UI/Diagnostics/PingOverlay.h"
+#include "Network/RoundTripMeter.h"
 #include "Core/Utilities/Log/MuLogger.h"
 #include "Core/Utilities/PlatformInfo.h"
 #include "Core/Text/Utf8.h"
@@ -95,6 +98,7 @@ extern CTimer* g_pTimer;
 extern DWORD g_dwMouseUseUIID;
 extern wchar_t GrabFileName[256];
 extern CHARACTER* Hero;
+extern BOOL g_bGameServerConnected;
 extern int HeroTile;
 extern bool Destroy;
 extern double WorldTime;
@@ -787,7 +791,9 @@ static void UpdateDiagnostics()
     summary.details = g_bShowDebugInfo;
     summary.counters = g_bShowGLStatsOverlay;
     summary.fpsOnly = g_bShowFpsCounter;
-    summary.fps = FPS_AVG;
+    // Presented frames, not loop turns; FPS_AVG until the renderer has a full second of them.
+    const double presentedFps = Render::FrameStatsOfRenderer().Rate();
+    summary.fps = presentedFps > 0.0 ? presentedFps : FPS_AVG;
     summary.averageFps = s_avgFps;
     summary.lowFps = s_onePercentLow;
     summary.slowestFps = s_slowestFrameFps;
@@ -803,6 +809,19 @@ static void UpdateDiagnostics()
     summary.history = std::span<const float>(s_frameTimesMs, static_cast<size_t>(s_frameCount));
     summary.oldestSample = s_frameCount < FRAME_HISTORY_SIZE ? 0 : s_frameIndex;
     UI::Diagnostics::Update(summary);
+}
+
+// The ping after $ping: requests go to the game server only, the connect server doesn't know them.
+static void UpdatePing()
+{
+    Network::RoundTripMeter& meter = Network::Ping();
+    const auto now = Network::RoundTripMeter::Clock::now();
+    if (SocketClient != nullptr && g_bGameServerConnected && SocketClient->State() == Network::ConnectionState::Open)
+    {
+        if (const std::optional<uint32_t> token = meter.NextRequest(now))
+            SocketClient->ToGameServer()->SendRoundTripRequest(*token);
+    }
+    UI::Diagnostics::PingOverlay::Update(meter.Read(now));
 }
 
 static void UpdateLoginSceneReconnect()
@@ -1287,6 +1306,7 @@ void MainScene(HDC hDC)
         {
             FRAME_PROFILE(Overlay);
             UpdateDiagnostics();
+            UpdatePing();
             UI::Reconnect::RenderDialog();
         }
 

@@ -23,6 +23,7 @@
 #include "Render/PostProcessing/EdgeSmoothing.h"
 #include "Render/PostProcessing/RenderScale.h"
 #include "Render/Renderer/Antialiasing.h"
+#include "Render/Renderer/FrameExtension.h"
 #include "Render/Look/LookTuning.h"
 #include "Core/Text/Utf8.h"
 #include "Core/Text/NumberParse.h"
@@ -41,6 +42,7 @@
 #include "UI/Theme/ThemeSelection.h"
 #include "UI/Windows/RememberPasswordPrompt.h"
 #include "Core/Utilities/StringUtils.h"
+#include "Network/RoundTripMeter.h"
 
 #ifdef _EDITOR
 #include "../MuEditor/UI/Console/MuEditorConsoleUI.h"
@@ -112,6 +114,10 @@ namespace
 bool CheckDeveloperLookCommand(const std::wstring& command)
 {
     if (Render::Look::HandleDeveloperCommand(command) || Render::Look::HandleFeatureOverrideCommand(command))
+    {
+        return true;
+    }
+    if (mu::HandleFrameExtensionCommand(command))
     {
         return true;
     }
@@ -490,6 +496,11 @@ ConsoleCommandResult CmuConsoleDebug::CheckCommand(const std::wstring& strComman
         return Handled();
     }
 #endif
+    if (strCommand.compare(L"$ping") == 0)
+    {
+        Network::Ping().Show(Network::RoundTripMeter::Clock::now());
+        return Handled();
+    }
     if (strCommand.compare(L"$fpscounter on") == 0)
     {
         SetShowFpsCounter(true);

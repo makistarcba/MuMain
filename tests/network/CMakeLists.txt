@@ -6,6 +6,13 @@ mu_add_test(
 )
 
 mu_add_test(
+    NAME test_round_trip_meter
+    SOURCES
+        test_round_trip_meter.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Network/RoundTripMeter.cpp
+)
+
+mu_add_test(
     NAME test_byte_order
     SOURCES
         test_byte_order.cpp
@@ -306,6 +313,14 @@ mu_add_test(
     NAME test_position_glide
     SOURCES
         test_position_glide.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/App/Platform/Windows/Winmain.cpp
+    LINK_LIBS MuClient
+)
+
+mu_add_test(
+    NAME test_hidden_notice
+    SOURCES
+        test_hidden_notice.cpp
         ${CMAKE_SOURCE_DIR}/src/source/App/Platform/Windows/Winmain.cpp
     LINK_LIBS MuClient
 )

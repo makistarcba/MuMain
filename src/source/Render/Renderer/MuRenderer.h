@@ -9,6 +9,7 @@
 //   - No #ifdef _WIN32 in game logic — cross-platform via stubs.
 #pragma once
 
+#include "FrameDescription.h"
 #include "FramePixelReadback.h"
 #include "SceneLighting.h"
 
@@ -60,19 +61,6 @@ enum class PostProcessingView : std::uint8_t
     Scene,
     BloomSource,
     Bloom,
-};
-
-// The look profile's post-processing values (Render::Look): the bloom strength
-// (0: no bloom), the weight each wider bloom level adds to the next narrower one,
-// and how much of the map's colour grading applies (0.1 to 1).
-struct PostProcessingLook
-{
-    float bloomStrength = 0.0f;
-    float bloomLevelFalloff = 0.5f;
-    float gradingStrength = 1.0f;
-    // Ambient occlusion: how much it darkens (0: none) and how far it looks, in world units.
-    float ambientOcclusionStrength = 0.0f;
-    float ambientOcclusionRadius = 60.0f;
 };
 
 // ---------------------------------------------------------------------------
@@ -514,6 +502,13 @@ public:
     // Per-frame lifecycle. Called from the MuMain.cpp game loop.
     virtual void BeginFrame() {}
     virtual void EndFrame() {}
+    // How the current frame is drawn, decided in BeginFrame (FrameDescription.h); the last frame's
+    // between frames.
+    [[nodiscard]] virtual const FrameDescription& Frame() const
+    {
+        static const FrameDescription none;
+        return none;
+    }
     virtual void SetStatsEnabled(bool /*enabled*/) {}
     [[nodiscard]] virtual RendererStats GetFrameStats() const
     {

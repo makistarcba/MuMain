@@ -118,7 +118,11 @@ mu_add_test(
         test_color_grading_table.cpp
         test_edge_smoothing.cpp
         test_render_scale.cpp
+        test_frame_extension.cpp
+        test_frame_description.cpp
         ${CMAKE_SOURCE_DIR}/src/source/Render/PostProcessing/BloomSource.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/Renderer/FrameExtension.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/Renderer/FrameDescription.cpp
         ${CMAKE_SOURCE_DIR}/src/source/Render/PostProcessing/EdgeSmoothing.cpp
         ${CMAKE_SOURCE_DIR}/src/source/Render/PostProcessing/RenderScale.cpp
         ${CMAKE_SOURCE_DIR}/src/source/Core/Text/NumberParse.cpp
@@ -293,6 +297,17 @@ mu_add_test(
     LINK_LIBS glm::glm
 )
 target_compile_definitions(sun_shadow_tests PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE)
+
+mu_add_test(
+    NAME final_scene_lighting_tests
+    SOURCES
+        test_final_scene_lighting.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/Lighting/FinalSceneLighting.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/Lighting/SunShadow.cpp
+        ${CMAKE_SOURCE_DIR}/src/source/Render/Renderer/SceneLighting.cpp
+    LINK_LIBS glm::glm
+)
+target_compile_definitions(final_scene_lighting_tests PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE)
 
 mu_add_test(
     NAME single_sample_twins_tests
